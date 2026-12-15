@@ -895,11 +895,12 @@ static const uint8_t *unmarshal_one_def(
     const uint8_t *data,
     JanetFuncDef **out,
     int flags) {
+    MARSH_STACKCHECK;
     MARSH_EOS(st, data);
     if (*data == LB_FUNCDEF_REF) {
         data++;
         int32_t index = readint(st, &data);
-        if (index < 0 || index >= janet_v_count(st->lookup_defs))
+        if (index < 0 || index >= janet_v_count(st->lookup_defs) || NULL == st->lookup_defs[index])
             janet_panicf("invalid funcdef reference %d", index);
         *out = st->lookup_defs[index];
     } else {
@@ -921,7 +922,9 @@ static const uint8_t *unmarshal_one_def(
         def->symbolmap = NULL;
         def->symbolmap_length = 0;
         def->named_args_count = 0;
-        janet_v_push(st->lookup_defs, def);
+        /* Not referenceable until fully unmarshalled */
+        int32_t def_index = janet_v_count(st->lookup_defs);
+        janet_v_push(st->lookup_defs, NULL);
 
         /* Set default lengths to zero */
         int32_t bytecode_length = 0;
@@ -1065,6 +1068,7 @@ static const uint8_t *unmarshal_one_def(
         }
 
         /* Set def */
+        st->lookup_defs[def_index] = def;
         *out = def;
     }
     return data;
@@ -1221,6 +1225,15 @@ static const uint8_t *unmarshal_one_fiber(
     int status = janet_fiber_status(fiber);
     if (status < 0 || status > JANET_STATUS_ALIVE) {
         janet_panic("invalid fiber status");
+    }
+
+    /* A fiber with no stack frames must not be resumable, or the VM reads the frame header before fiber->data */
+    if (frame == 0 &&
+            status != JANET_STATUS_DEAD &&
+            status != JANET_STATUS_ERROR &&
+            status != JANET_STATUS_ALIVE &&
+            !(status >= JANET_STATUS_USER0 && status <= JANET_STATUS_USER4)) {
+        janet_panic("fiber with no stack frames cannot be resumable");
     }
 
     /* Return data */
@@ -1441,6 +1454,10 @@ static const uint8_t *unmarshal_one(
             *out = janet_wrap_function(func);
             janet_v_push(st->lookup, *out);
             data = unmarshal_one_def(st, data, &def, flags + 1);
+            if (def->environments_length != len) {
+                janet_panicf("invalid function - env count %d does not match funcdef (%d)",
+                             len, def->environments_length);
+            }
             func->def = def;
             for (int32_t i = 0; i < len; i++) {
                 data = unmarshal_one_env(st, data, &(func->envs[i]), flags + 1);

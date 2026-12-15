@@ -739,6 +739,7 @@ void janet_parser_flush(JanetParser *parser) {
     parser->statecount = 1;
     parser->bufcount = 0;
     parser->pending = 0;
+    parser->states[0].argn = 0;
 }
 
 const char *janet_parser_error(JanetParser *parser) {
@@ -962,7 +963,7 @@ JANET_CORE_FN(cfun_parse_insert,
     if (s->flags & PFLAG_COMMENT) s--;
     if (s->flags & PFLAG_CONTAINER) {
         s->argn++;
-        if (p->statecount == 1) {
+        if (s == p->states) {
             p->pending++;
             Janet tup = janet_wrap_tuple(janet_tuple_n(argv + 1, 1));
             push_arg(p, tup);

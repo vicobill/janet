@@ -963,4 +963,52 @@
 
     ```))
 
+(assert-error "negative argument" (peg/compile ~(argument -1)))
+
+# A matchtime or replacement callback that grows the buffer being matched
+# reallocates its storage. The matcher kept pointing at the old allocation,
+# so the rest of the match read freed memory.
+(def peg-grow-buf @"aaaaaaaa")
+(assert-error
+  "peg/match callback resizing input buffer"
+  (peg/match ~(* (cmt (<- "a")
+                      ,(fn [_]
+                         (buffer/push peg-grow-buf (string/repeat "x" 100000))
+                         true))
+                 (some "a"))
+             peg-grow-buf))
+
+(def peg-grow-buf2 @"aXbXcXd")
+(assert-error
+  "peg/replace callback resizing input buffer"
+  (peg/replace "X"
+                   (fn [&]
+                     (buffer/push peg-grow-buf2 (string/repeat "y" 100000))
+                     "Z")
+                   peg-grow-buf2))
+
+(def peg-grow-buf3 @"aXbXcXd")
+(assert-error
+  "peg/replace-all callback resizing input buffer"
+  (peg/replace-all "X"
+                   (fn [&]
+                     (buffer/push peg-grow-buf3 (string/repeat "y" 100000))
+                     "Z")
+                   peg-grow-buf3))
+
+# A table grammar was cloned whole, so entries under non-keyword keys landed in
+# the table the compiler also uses as its rule cache. They were read back as
+# bytecode offsets with no type or range check, so matching jumped past the end
+# of the bytecode.
+(def grammar-int-key (table :main '(* "a" "b") "a" 99999))
+(check-match grammar-int-key "ab" true)
+
+(def grammar-kw-key (table :main '(* "a" "b") "a" :not-a-rule))
+(check-match grammar-kw-key "ab" true)
+
+# Tuple keys are only looked up in the local grammar, so they need it too.
+(def grammar-tuple-key (table :main '(* (any "a") "b")))
+(put grammar-tuple-key '(any "a") 99999)
+(check-match grammar-tuple-key "aab" true)
+
 (end-suite)

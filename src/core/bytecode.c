@@ -1770,13 +1770,24 @@ void janet_bytecode_optimize(JanetFuncDef *def, int32_t level) {
 
 /* Verify some bytecode */
 int janet_verify(JanetFuncDef *def) {
-    int vargs = !!(def->flags & JANET_FUNCDEF_FLAG_VARARG);
+    /* vararg, structarg and namedargs each reserve a tuple slot at index arity */
+    int vargs = !!(def->flags & (JANET_FUNCDEF_FLAG_VARARG | JANET_FUNCDEF_FLAG_STRUCTARG | JANET_FUNCDEF_FLAG_NAMEDARGS));
     int32_t i;
     int32_t maxslot = def->arity + vargs;
     int32_t sc = def->slotcount;
 
     if (def->environments_length > 256) return 15;
     if (def->bytecode_length == 0) return 1;
+
+    /* Named args are the first named_args_count constants, so the count must fit the constant array */
+    if ((def->flags & JANET_FUNCDEF_FLAG_NAMEDARGS) &&
+            (def->named_args_count < 0 || def->named_args_count > def->constants_length))
+        return 17;
+
+    /* Environment indices must be -1 or non-negative */
+    for (i = 0; i < def->environments_length; i++) {
+        if (def->environments[i] < -1) return 16;
+    }
 
     if (maxslot > sc) return 2;
 

@@ -67,6 +67,12 @@
 (assert (= (try (os/strftime "%H:%M:%") ([err] err))
            "invalid conversion specifier")
         "invalid conversion specifier 2")
+# strftime leaves its buffer indeterminate when the result does not fit,
+# so an oversized result must not be read back with strlen.
+(assert (= (os/strftime (string/repeat "a" 249) 0) (string/repeat "a" 249))
+        "strftime result that fills the buffer")
+(assert (= (os/strftime (string/repeat "%Y" 200) 0) "")
+        "strftime result too long for the buffer")
 
 # 07db4c530
 (os/setenv "TESTENV1" "v1")
@@ -198,5 +204,38 @@
 # os/which changes
 (assert (os/which (os/which)) "os/which 1 arg")
 (assert (not (os/which :gobbledegook)) "os/which 2")
+
+# Issue #1946
+# os/spawn env with embedded 0s or =s
+# A 0 in a value used to end the variable early on Windows, so the rest of
+# the value was read as a new variable. A key containing = or 0 is skipped,
+# the same as on POSIX.
+(defn env-slurp
+  [env code]
+  (def proc (os/spawn [;run janet "-e" code] :epx
+                      (merge (os/environ) env {:out :pipe})))
+  (def buf @"")
+  (ev/gather
+    (:read (proc :out) :all buf)
+    (:wait proc))
+  (string/trimr buf))
+(assert (= "bar-"
+           (env-slurp {"JANET_ENV_A" "bar\0JANET_ENV_B=injected"}
+                      `(prin (os/getenv "JANET_ENV_A") (os/getenv "JANET_ENV_B" "-"))`))
+        "os/spawn env value with embedded 0")
+(assert (= "-"
+           (env-slurp {"JANET_ENV_C=JANET_ENV_D" "x"}
+                      `(prin (os/getenv "JANET_ENV_C" "-"))`))
+        "os/spawn env key with =")
+
+# os/cryptorand length overflow
+# The new length was computed as (+ (length buf) n) in int32, so a total above
+# INT32_MAX wrapped negative, the resize was skipped, and n bytes were written
+# from the old end of the buffer anyway. Both splits of the same total are
+# checked, since n alone is in range.
+(assert-error "cryptorand length overflow"
+              (os/cryptorand 2147483647 (buffer/new-filled 1)))
+(assert-error "cryptorand length overflow, larger buffer"
+              (os/cryptorand 2147483646 (buffer/new-filled 2)))
 
 (end-suite)

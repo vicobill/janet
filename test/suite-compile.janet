@@ -204,4 +204,11 @@
 (check-lint-compile '|(when-with [_ nil] (print $200)) "dead code + upvalues 1")
 (check-lint-compile '|(when-with [_ nil] (print $255)) "dead code + upvalues 2")
 
+# Fuzz check
+(check-bad-compile '(->'(--)|x /(--)(-)(--)(--)(-)(--)(--)(-)(--)(--)(--)(-)(--)(--)(-)|x) "fuzz case 1")
+(check-bad-compile '(->|* /(--)(--)/(--)(--)-=(--)(--)-=(--)(--)-=) "fuzz case 2")
+
+# Jump target overflow check
+(check-good-compile ~|(< ,;(seq [_ :range [0 11000]] 2)) "jump target overflow")
+
 (end-suite)

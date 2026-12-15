@@ -118,21 +118,43 @@ const char *const janet_status_names[16] = {
     "alive"
 };
 
-uint32_t janet_hash_mix(uint32_t input, uint32_t more) {
-    uint32_t mix1 = (more + 0x9e3779b9 + (input << 6) + (input >> 2));
-    return input ^ (0x9e3779b9 + (mix1 << 6) + (mix1 >> 2));
+/* Hash 64 bits into 32 with MurmurHash3's finalizer step, then high half */
+int32_t janet_hash_u64(uint64_t h) {
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return (int32_t)(h >> 32);
 }
 
 #ifndef JANET_PRF
 
+/* hash for strings, symbols and keywords */
 int32_t janet_string_calchash(const uint8_t *str, int32_t len) {
-    if (NULL == str || len == 0) return 5381;
-    const uint8_t *end = str + len;
-    uint32_t hash = 5381;
-    while (str < end)
-        hash = (hash << 5) + hash + *str++;
-    hash = janet_hash_mix(hash, (uint32_t) len);
-    return (int32_t) hash;
+    uint64_t hash = 0x9e3779b97f4a7c15ULL * ((uint64_t) len + 1);
+    int32_t i = 0;
+    for (; len - i >= 8; i += 8) {
+        uint64_t word;
+        memcpy(&word, str + i, 8);
+        hash += word * 0xc2b2ae3d27d4eb4fULL;
+        hash = (hash << 31) | (hash >> 33);
+        hash *= 0x9e3779b185ebca87ULL;
+    }
+    /* So short strings stay fast, load 0-7 bytes in 2 overlapping loads */
+    uint64_t tail = 0;
+    int32_t r = len - i;
+    if (r >= 4) {
+        uint32_t lo, hi;
+        memcpy(&lo, str + i, 4);
+        memcpy(&hi, str + i + r - 4, 4);
+        tail = ((uint64_t) hi << 32) | lo;
+    } else if (r > 0) {
+        /* xxHash approach uses bits 16-23 for first, 24-31 for middle,  0-7 for last
+         * then length at bits 8-15. [b:24..31][a:16..23][r:8..15][c:0..7] */
+        tail = ((uint64_t) str[i] << 16) | ((uint64_t) str[i + r / 2] << 24) | str[i + r - 1] | ((uint64_t) r << 8);
+    }
+    return janet_hash_u64(hash ^ tail);
 }
 
 #else
@@ -249,28 +271,16 @@ int32_t janet_string_calchash(const uint8_t *str, int32_t len) {
 
 /* Computes hash of an array of values */
 int32_t janet_array_calchash(const Janet *array, int32_t len) {
-    const Janet *end = array + len;
-    uint32_t hash = 33;
-    while (array < end) {
-        hash = janet_hash_mix(hash, janet_hash(*array++));
+    uint64_t hash = 0xc2b2ae3d27d4eb4fULL * ((uint64_t) len + 1);
+    for (int32_t i = 0; i < len; i++) {
+        hash += (uint32_t) janet_hash(array[i]) * 0xc2b2ae3d27d4eb4fULL;
+        hash = (hash << 31) | (hash >> 33);
+        hash *= 0x9e3779b185ebca87ULL;
     }
-    return (int32_t) hash;
+    return janet_hash_u64(hash);
 }
 
-/* Computes hash of an array of values */
-int32_t janet_kv_calchash(const JanetKV *kvs, int32_t len) {
-    const JanetKV *end = kvs + len;
-    uint32_t hash = 33;
-    while (kvs < end) {
-        hash = janet_hash_mix(hash, janet_hash(kvs->key));
-        hash = janet_hash_mix(hash, janet_hash(kvs->value));
-        kvs++;
-    }
-    return (int32_t) hash;
-}
-
-/* Calculate next power of 2. May overflow. If n < 0,
- * will return 0. */
+/* Calculate next power of 2, saturated at DICT_MAX. If n < 0, will return 0. */
 int32_t janet_tablen(int32_t n) {
     if (n < 0) return 0;
     n |= n >> 1;
@@ -278,7 +288,16 @@ int32_t janet_tablen(int32_t n) {
     n |= n >> 4;
     n |= n >> 8;
     n |= n >> 16;
-    return n == INT32_MAX ? INT32_MAX : n + 1;
+    return n >= DICT_MAX ? DICT_MAX : n + 1;
+}
+
+/* Capacity for table or struct holding `count` pairs. Both should be under half full.
+ * structs don't change/rehash. tables rehash when over half full and lookups for missing
+ * keys stop on the first empty slot. janet_maphash needs a power of 2 and janet_tablen
+ * returns the smallest power of 2 above its arg, so 2 * count - 1.
+ * Past INT32_MAX / 2, 2 * count would overflow, so fallback to janet_tablen */
+int32_t janet_dict_capacity(int32_t count) {
+    return (count > 0 && count <= INT32_MAX / 2) ? janet_tablen(2 * count - 1) : janet_tablen(count);
 }
 
 /* Avoid some undefined behavior that was common in the code base. */
@@ -290,6 +309,7 @@ void safe_memcpy(void *dest, const void *src, size_t len) {
 /* Helper to find a value in a Janet struct or table like janet_dict_find, for keys
  * equaling stored key that is not bitwise identical to it. */
 const JanetKV *janet_dict_find_deep(const JanetKV *buckets, int32_t cap, Janet key) {
+    janet_assert(cap != 0, "bad capacity");
     int32_t index = janet_maphash(cap, janet_hash(key));
     int32_t i;
     const JanetKV *first_bucket = NULL;
@@ -320,6 +340,58 @@ const JanetKV *janet_dict_find_deep(const JanetKV *buckets, int32_t cap, Janet k
         }
     }
     return first_bucket;
+}
+
+/* Search the dict when we know that the key equality check is simple */
+const JanetKV *janet_dict_find_shallow(const JanetKV *buckets, int32_t cap, Janet key) {
+    janet_assert(cap != 0, "bad capacity");
+    int32_t hash;
+    /* Manual inline common case of symbol or keyword */
+    if (janet_checktype(key, JANET_KEYWORD) || janet_checktype(key, JANET_SYMBOL)) {
+        hash = janet_string_hash(janet_unwrap_string(key));
+    } else {
+        hash = janet_hash(key);
+    }
+    int32_t index = janet_maphash(cap, hash);
+    int32_t i;
+    const JanetKV *first_bucket = NULL;
+    /* Higher half */
+    for (i = index; i < cap; i++) {
+        const JanetKV *kv = buckets + i;
+        if (janet_checktype(kv->key, JANET_NIL)) {
+            if (janet_checktype(kv->value, JANET_NIL)) {
+                return kv;
+            } else if (NULL == first_bucket) {
+                first_bucket = kv;
+            }
+        } else if (janet_bitwise_same(kv->key, key)) {
+            return buckets + i;
+        }
+    }
+    /* Lower half */
+    for (i = 0; i < index; i++) {
+        const JanetKV *kv = buckets + i;
+        if (janet_checktype(kv->key, JANET_NIL)) {
+            if (janet_checktype(kv->value, JANET_NIL)) {
+                return kv;
+            } else if (NULL == first_bucket) {
+                first_bucket = kv;
+            }
+        } else if (janet_bitwise_same(kv->key, key)) {
+            return buckets + i;
+        }
+    }
+    return first_bucket;
+}
+
+#define HARD_KEY_TYPES (JANET_TFLAG_NIL | JANET_TFLAG_STRING | JANET_TFLAG_TUPLE | JANET_TFLAG_STRUCT | JANET_TFLAG_ABSTRACT)
+
+const JanetKV *janet_dict_find(const JanetKV *buckets, int32_t cap, Janet key) {
+    if (janet_checktypes(key, HARD_KEY_TYPES) || (janet_checktype(key, JANET_NUMBER) && janet_unwrap_number(key) == 0)) {
+        return janet_dict_find_deep(buckets, cap, key);
+    } else {
+        return janet_dict_find_shallow(buckets, cap, key);
+    }
 }
 
 /* Helper to find a keyword, symbol, or string in a Janet struct or table without allocating
@@ -981,7 +1053,6 @@ int32_t janet_sorted_keys(const JanetKV *dict, int32_t cap, int32_t *index_buffe
 
     /* Return number of indices found */
     return next_index;
-
 }
 
 /* Clock shims for various platforms */
