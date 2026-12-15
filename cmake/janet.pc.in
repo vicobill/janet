@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+
+Name: janet
+Url: https://janet-lang.org
+Description: Library for the Janet programming language.
+Version: @JANET_VERSION_STRING@
+Cflags: -I${includedir}
+Libs: -L${libdir} -ljanet
